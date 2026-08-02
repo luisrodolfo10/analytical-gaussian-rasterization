@@ -441,3 +441,8 @@ void CudaRasterizer::Rasterizer::backward(
 		(glm::vec3*)dL_dscale,
 		(glm::vec4*)dL_drot), debug)
 }
+/*
+ * @Author: Luis Rodolfo Macias
+ * @Email: mjluisrodolfo@gmail.com
+ * @Date: 2026-08-02
+ */

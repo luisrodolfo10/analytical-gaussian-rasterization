@@ -1,3 +1,7 @@
+# @Author: Luis Rodolfo Macias
+# @Email: mjluisrodolfo@gmail.com
+# @Date: 2026-08-02
+
 """Public interface for analytical Gaussian rasterization."""
 
 from importlib.metadata import version
