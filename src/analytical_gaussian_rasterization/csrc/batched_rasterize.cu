@@ -1,4 +1,10 @@
 /*
+ * @Author: Luis Rodolfo Macias
+ * @Email: mjluisrodolfo@gmail.com
+ * @Date: 2026-08-02
+ */
+
+/*
  * Fused batched analytical compositor.
  *
  * The image id is part of every tile/depth sort key, following the batching

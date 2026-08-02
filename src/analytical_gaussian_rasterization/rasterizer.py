@@ -1,3 +1,7 @@
+# @Author: Luis Rodolfo Macias
+# @Email: mjluisrodolfo@gmail.com
+# @Date: 2026-08-02
+
 """PyTorch interface for the analytical CUDA rasterizer.
 
 Copyright (C) 2023, Inria, GRAPHDECO research group.

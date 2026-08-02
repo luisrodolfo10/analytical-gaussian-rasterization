@@ -1,3 +1,7 @@
+# @Author: Luis Rodolfo Macias
+# @Email: mjluisrodolfo@gmail.com
+# @Date: 2026-08-02
+
 """gsplat-style batched interface for analytical Gaussian rasterization."""
 
 from __future__ import annotations

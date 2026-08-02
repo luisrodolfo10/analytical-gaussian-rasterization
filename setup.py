@@ -1,3 +1,7 @@
+# @Author: Luis Rodolfo Macias
+# @Email: mjluisrodolfo@gmail.com
+# @Date: 2026-08-02
+
 """Build the PyTorch CUDA extension; package metadata lives in pyproject.toml."""
 
 from pathlib import Path

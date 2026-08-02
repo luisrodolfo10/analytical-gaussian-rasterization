@@ -1,3 +1,9 @@
+/*
+ * @Author: Luis Rodolfo Macias
+ * @Email: mjluisrodolfo@gmail.com
+ * @Date: 2026-08-02
+ */
+
 #pragma once
 
 #include <torch/extension.h>
