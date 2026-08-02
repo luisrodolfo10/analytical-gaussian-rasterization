@@ -1,0 +1,166 @@
+"""CUDA integration test for fused scene and camera batching."""
+
+from __future__ import annotations
+
+import torch
+
+from analytical_gaussian_rasterization import rasterization
+
+
+def _inputs() -> dict[str, torch.Tensor]:
+    torch.manual_seed(7)
+    device = torch.device("cuda")
+    batch_size, camera_count, point_count = 2, 3, 11
+    means = torch.randn(batch_size, point_count, 3, device=device) * 0.16
+    means[..., 2] += 2.4
+    means[1, :, 0] += 0.08
+    quats = torch.zeros(batch_size, point_count, 4, device=device)
+    quats[..., 0] = 1.0
+    scales = torch.tensor([0.075, 0.052, 0.035], device=device).expand(
+        batch_size, point_count, 3
+    ).clone()
+    opacities = torch.full((batch_size, point_count), 0.68, device=device)
+    colors = torch.rand(batch_size, point_count, 3, device=device)
+    viewmats = torch.eye(4, device=device).expand(
+        batch_size, camera_count, 4, 4
+    ).clone()
+    viewmats[:, 1, 0, 3] = 0.08
+    viewmats[:, 2, 0, 3] = -0.08
+    # Exercise the empty-image path without changing the other five views.
+    viewmats[1, 2, 2, 3] = -10.0
+    intrinsics = torch.tensor(
+        [[28.0, 0.0, 16.0], [0.0, 28.0, 16.0], [0.0, 0.0, 1.0]],
+        device=device,
+    ).expand(batch_size, camera_count, 3, 3).clone()
+    backgrounds = torch.rand(batch_size, camera_count, 3, device=device) * 0.1
+    return {
+        "means": means,
+        "quats": quats,
+        "scales": scales,
+        "opacities": opacities,
+        "colors": colors,
+        "viewmats": viewmats,
+        "Ks": intrinsics,
+        "backgrounds": backgrounds,
+    }
+
+
+def _differentiable_inputs() -> dict[str, torch.Tensor]:
+    values = _inputs()
+    for name in ("means", "quats", "scales", "opacities", "colors"):
+        values[name] = values[name].detach().clone().requires_grad_(True)
+    return values
+
+
+def _render(values: dict[str, torch.Tensor], packed: bool):
+    return rasterization(
+        values["means"],
+        values["quats"],
+        values["scales"],
+        values["opacities"],
+        values["colors"],
+        values["viewmats"],
+        values["Ks"],
+        32,
+        32,
+        backgrounds=values["backgrounds"],
+        packed=packed,
+        render_mode="RGB+D",
+    )
+
+
+def test_fused_batched_rasterization_matches_single_render_loop() -> None:
+    if not torch.cuda.is_available():
+        raise RuntimeError("This integration test requires CUDA.")
+
+    fused_inputs = _differentiable_inputs()
+    fused_color, fused_alpha, fused_meta = _render(fused_inputs, packed=False)
+    fused_loss = fused_color.square().mean() + fused_alpha.square().mean()
+    fused_loss.backward()
+    fused_grads = {
+        name: fused_inputs[name].grad.detach().clone()
+        for name in ("means", "quats", "scales", "opacities", "colors")
+    }
+
+    loop_inputs = _differentiable_inputs()
+    loop_colors, loop_alphas = [], []
+    for batch_index in range(2):
+        scene_colors, scene_alphas = [], []
+        for camera_index in range(3):
+            color, alpha, _ = rasterization(
+                loop_inputs["means"][batch_index],
+                loop_inputs["quats"][batch_index],
+                loop_inputs["scales"][batch_index],
+                loop_inputs["opacities"][batch_index],
+                loop_inputs["colors"][batch_index],
+                loop_inputs["viewmats"][batch_index, camera_index : camera_index + 1],
+                loop_inputs["Ks"][batch_index, camera_index : camera_index + 1],
+                32,
+                32,
+                backgrounds=loop_inputs["backgrounds"][
+                    batch_index, camera_index : camera_index + 1
+                ],
+                render_mode="RGB+D",
+            )
+            scene_colors.append(color[0])
+            scene_alphas.append(alpha[0])
+        loop_colors.append(torch.stack(scene_colors))
+        loop_alphas.append(torch.stack(scene_alphas))
+    loop_color = torch.stack(loop_colors)
+    loop_alpha = torch.stack(loop_alphas)
+    (loop_color.square().mean() + loop_alpha.square().mean()).backward()
+
+    torch.testing.assert_close(fused_color, loop_color, rtol=2e-5, atol=2e-6)
+    torch.testing.assert_close(fused_alpha, loop_alpha, rtol=2e-5, atol=2e-6)
+    for name, fused_grad in fused_grads.items():
+        loop_grad = loop_inputs[name].grad
+        assert loop_grad is not None and torch.isfinite(loop_grad).all()
+        # Pixel-gradient atomics arrive in a different order in the fused launch.
+        torch.testing.assert_close(fused_grad, loop_grad, rtol=1e-3, atol=1e-5)
+
+    packed_inputs = _differentiable_inputs()
+    packed_color, packed_alpha, packed_meta = _render(packed_inputs, packed=True)
+    (packed_color.square().mean() + packed_alpha.square().mean()).backward()
+    torch.testing.assert_close(packed_color, fused_color.detach(), rtol=2e-5, atol=2e-6)
+    torch.testing.assert_close(packed_alpha, fused_alpha.detach(), rtol=2e-5, atol=2e-6)
+    for name, fused_grad in fused_grads.items():
+        packed_grad = packed_inputs[name].grad
+        assert packed_grad is not None and torch.isfinite(packed_grad).all()
+        torch.testing.assert_close(fused_grad, packed_grad, rtol=1e-3, atol=1e-5)
+    assert fused_meta["radii"].shape == (2, 3, 11)
+    assert packed_meta["radii"].ndim == 1
+    assert packed_meta["batch_ids"].shape == packed_meta["radii"].shape
+    assert packed_alpha[1, 2].max() == 0
+
+    # Covariance, SH, expected-depth, and channel-chunk paths share the same
+    # batch orchestration and receive a compact smoke check here.
+    extra = _inputs()
+    rotation_matrices = torch.eye(3, device="cuda").expand(2, 11, 3, 3)
+    covars = (
+        rotation_matrices
+        @ torch.diag_embed(extra["scales"].square())
+        @ rotation_matrices.transpose(-1, -2)
+    ).detach().requires_grad_(True)
+    sh = (torch.rand(2, 11, 4, 37, device="cuda") * 0.05).requires_grad_(True)
+    features, alpha, meta = rasterization(
+        extra["means"], None, None, extra["opacities"], sh,
+        extra["viewmats"], extra["Ks"], 32, 32,
+        backgrounds=torch.zeros(2, 3, 37, device="cuda"),
+        covars=covars, sh_degree=1, render_mode="ED",
+    )
+    assert features.shape == alpha.shape == (2, 3, 32, 32, 1)
+    assert meta["means2d"].shape == (2, 3, 11, 2)
+    features.mean().backward()
+    assert sh.grad is not None and torch.isfinite(sh.grad).all()
+    assert covars.grad is not None and torch.isfinite(covars.grad).all()
+
+    try:
+        rasterization(
+            extra["means"], extra["quats"], extra["scales"],
+            extra["opacities"], extra["colors"], extra["viewmats"], extra["Ks"],
+            32, 32, render_mode="invalid",  # type: ignore[arg-type]
+        )
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("invalid render_mode was accepted")

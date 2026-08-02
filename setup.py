@@ -18,9 +18,11 @@ setup(
                 str(CSRC / "cuda_rasterizer" / "forward.cu"),
                 str(CSRC / "cuda_rasterizer" / "backward.cu"),
                 str(CSRC / "rasterize_points.cu"),
+                str(CSRC / "batched_rasterize.cu"),
                 str(CSRC / "bindings.cpp"),
             ],
             include_dirs=[str(ROOT / CSRC / "third_party" / "glm")],
+            extra_compile_args={"cxx": ["-O3"], "nvcc": ["-O3"]},
         )
     ],
     cmdclass={"build_ext": BuildExtension.with_options(use_ninja=True)},
