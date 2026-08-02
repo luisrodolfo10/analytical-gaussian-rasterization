@@ -27,7 +27,42 @@ There is no CPU fallback and no just-in-time compilation during import.
 
 ## Installation
 
-Install a published commit directly from GitHub:
+### Install release v0.2.0
+
+Pin the rasterizer to the `v0.2.0` Git tag in a consuming project's
+`pyproject.toml`:
+
+```toml
+[project]
+dependencies = [
+  "torch>=2.0",
+  "analytical-gaussian-rasterization @ git+https://github.com/luisrodolfo10/analytical-gaussian-rasterization.git@v0.2.0",
+]
+```
+
+For a private repository accessed through SSH, use:
+
+```toml
+[project]
+dependencies = [
+  "torch>=2.0",
+  "analytical-gaussian-rasterization @ git+ssh://git@github.com/luisrodolfo10/analytical-gaussian-rasterization.git@v0.2.0",
+]
+```
+
+Then install the consuming project:
+
+```bash
+python -m pip install .
+```
+
+Before using either dependency declaration, publish the local release tag:
+
+```bash
+git push origin refs/tags/v0.2.0
+```
+
+To install another published commit directly from GitHub:
 
 ```bash
 pip install "analytical-gaussian-rasterization @ git+https://github.com/<owner>/<repo>.git@<commit>"
