@@ -81,7 +81,7 @@ version = "0.2.0"
 requires-dist = ["torch"]
 ```
 
-Match the Torch constraint and CUDA index to the consuming project.
+Match the Torch constraint and CUDA index to the specific project.
 
 ### Build configuration
 
