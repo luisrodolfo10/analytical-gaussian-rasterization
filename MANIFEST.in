@@ -1,0 +1,5 @@
+include LICENSE.md
+include README.md
+recursive-include assets *.md *.ply
+recursive-include src/analytical_gaussian_rasterization/csrc *.cpp *.cu *.h *.hpp *.inl *.txt
+include tests/test_rasterize_example.py

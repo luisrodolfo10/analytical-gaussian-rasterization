@@ -1,0 +1,58 @@
+[build-system]
+requires = [
+  "setuptools>=77",
+  "wheel>=0.45",
+  "torch",
+  "ninja>=1.11",
+]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "analytical-gaussian-rasterization"
+version = "0.1.0"
+description = "Differentiable CUDA rasterization of 3D Gaussians with analytical pixel integration"
+readme = "README.md"
+requires-python = ">=3.9"
+license = "LicenseRef-Inria-Gaussian-Splatting"
+license-files = [
+  "LICENSE.md",
+  "src/analytical_gaussian_rasterization/csrc/third_party/glm/copying.txt",
+]
+authors = [
+  { name = "GRAPHDECO research group" },
+]
+dependencies = [
+  "torch",
+]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Intended Audience :: Science/Research",
+  "Operating System :: POSIX :: Linux",
+  "Programming Language :: C++",
+  "Programming Language :: Python :: 3",
+  "Topic :: Scientific/Engineering :: Artificial Intelligence",
+  "Topic :: Scientific/Engineering :: Image Processing",
+]
+
+[project.optional-dependencies]
+test = [
+  "build>=1.2",
+  "pytest>=8",
+]
+
+[project.urls]
+Upstream = "https://github.com/kv2000/UMA"
+"Original 3D Gaussian Splatting" = "https://github.com/graphdeco-inria/diff-gaussian-rasterization"
+
+[tool.setuptools]
+package-dir = { "" = "src" }
+include-package-data = true
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["analytical_gaussian_rasterization*"]
+
+[tool.pytest.ini_options]
+addopts = "-ra"
+testpaths = ["tests"]
+
