@@ -60,7 +60,7 @@ python -m pip install --no-build-isolation -e ".[test]"
 
 ### uv projects
 
-Consumers using `uv` can mirror the build configuration used for other PyTorch
+Users using `uv` can mirror the build configuration used for other PyTorch
 CUDA extensions:
 
 ```toml
