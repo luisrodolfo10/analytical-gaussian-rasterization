@@ -7,6 +7,7 @@ from .rasterizer import (
     GaussianRasterizer,
     rasterize_gaussians,
 )
+from .rendering import rasterization
 
 __version__ = version("analytical-gaussian-rasterization")
 
@@ -15,4 +16,5 @@ __all__ = [
     "GaussianRasterizer",
     "__version__",
     "rasterize_gaussians",
+    "rasterization",
 ]

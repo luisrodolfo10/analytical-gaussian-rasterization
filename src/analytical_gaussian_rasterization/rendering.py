@@ -1,0 +1,444 @@
+"""gsplat-style batched interface for analytical Gaussian rasterization."""
+
+from __future__ import annotations
+
+import math
+from typing import Literal
+
+import torch
+
+from . import _C
+
+RenderMode = Literal["RGB", "D", "ED", "RGB+D"]
+
+
+class _RasterizeProjected(torch.autograd.Function):
+    """Autograd bridge for the fused batched analytical compositor."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        means2d: torch.Tensor,
+        basis: torch.Tensor,
+        sigmas: torch.Tensor,
+        depths: torch.Tensor,
+        radii: torch.Tensor,
+        colors: torch.Tensor,
+        opacities: torch.Tensor,
+        image_ids: torch.Tensor,
+        gaussian_ids: torch.Tensor,
+        backgrounds: torch.Tensor,
+        width: int,
+        height: int,
+    ):
+        result = _C.rasterize_projected_batched(
+            means2d,
+            basis,
+            sigmas,
+            depths,
+            radii,
+            colors,
+            opacities,
+            image_ids,
+            backgrounds,
+            width,
+            height,
+        )
+        color, alpha, depth, point_list, ranges, final_t, n_contrib = result
+        ctx.width = width
+        ctx.height = height
+        ctx.save_for_backward(
+            means2d,
+            basis,
+            sigmas,
+            depths,
+            colors,
+            opacities,
+            image_ids,
+            gaussian_ids,
+            backgrounds,
+            point_list,
+            ranges,
+            final_t,
+            n_contrib,
+        )
+        return color, alpha, depth
+
+    @staticmethod
+    def backward(ctx, grad_color, grad_alpha, grad_depth):
+        (
+            means2d,
+            basis,
+            sigmas,
+            depths,
+            colors,
+            opacities,
+            image_ids,
+            gaussian_ids,
+            backgrounds,
+            point_list,
+            ranges,
+            final_t,
+            n_contrib,
+        ) = ctx.saved_tensors
+        del gaussian_ids
+        if grad_color is None:
+            grad_color = torch.zeros(
+                (*grad_alpha.shape[:-1], colors.shape[-1]),
+                device=colors.device,
+                dtype=colors.dtype,
+            )
+        if grad_alpha is None:
+            grad_alpha = torch.zeros_like(final_t).unsqueeze(-1)
+        if grad_depth is None:
+            grad_depth = torch.zeros_like(final_t).unsqueeze(-1)
+        grads = _C.rasterize_projected_batched_backward(
+            means2d,
+            basis,
+            sigmas,
+            depths,
+            colors,
+            opacities,
+            image_ids,
+            backgrounds,
+            point_list,
+            ranges,
+            final_t,
+            n_contrib,
+            grad_color.contiguous(),
+            grad_alpha.contiguous(),
+            grad_depth.contiguous(),
+            ctx.width,
+            ctx.height,
+        )
+        grad_means2d, grad_basis, grad_sigmas, grad_depths, grad_colors, grad_opacities = grads
+        return (
+            grad_means2d,
+            grad_basis,
+            grad_sigmas,
+            grad_depths,
+            None,
+            grad_colors,
+            grad_opacities,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+
+
+def _quaternion_to_matrix(quats: torch.Tensor) -> torch.Tensor:
+    """Convert wxyz quaternions to rotation matrices."""
+
+    q = torch.nn.functional.normalize(quats, dim=-1)
+    w, x, y, z = q.unbind(-1)
+    two = 2.0
+    return torch.stack(
+        (
+            1 - two * (y * y + z * z),
+            two * (x * y - w * z),
+            two * (x * z + w * y),
+            two * (x * y + w * z),
+            1 - two * (x * x + z * z),
+            two * (y * z - w * x),
+            two * (x * z - w * y),
+            two * (y * z + w * x),
+            1 - two * (x * x + y * y),
+        ),
+        dim=-1,
+    ).reshape(*q.shape[:-1], 3, 3)
+
+
+def _evaluate_sh(degree: int, coeffs: torch.Tensor, directions: torch.Tensor) -> torch.Tensor:
+    """Evaluate real spherical harmonics up to degree three."""
+
+    if degree < 0 or degree > 3:
+        raise ValueError("sh_degree must be between 0 and 3")
+    if coeffs.shape[-2] < (degree + 1) ** 2:
+        raise ValueError("colors does not contain enough SH coefficients")
+    x, y, z = directions.unbind(-1)
+    result = 0.28209479177387814 * coeffs[..., 0, :]
+    if degree > 0:
+        result = (
+            result
+            - 0.4886025119029199 * y[..., None] * coeffs[..., 1, :]
+            + 0.4886025119029199 * z[..., None] * coeffs[..., 2, :]
+            - 0.4886025119029199 * x[..., None] * coeffs[..., 3, :]
+        )
+    if degree > 1:
+        xx, yy, zz = x * x, y * y, z * z
+        xy, yz, xz = x * y, y * z, x * z
+        c2 = (1.0925484305920792, -1.0925484305920792, 0.31539156525252005,
+              -1.0925484305920792, 0.5462742152960396)
+        result = result + c2[0] * xy[..., None] * coeffs[..., 4, :]
+        result = result + c2[1] * yz[..., None] * coeffs[..., 5, :]
+        result = result + c2[2] * (2 * zz - xx - yy)[..., None] * coeffs[..., 6, :]
+        result = result + c2[3] * xz[..., None] * coeffs[..., 7, :]
+        result = result + c2[4] * (xx - yy)[..., None] * coeffs[..., 8, :]
+    if degree > 2:
+        c3 = (-0.5900435899266435, 2.890611442640554, -0.4570457994644658,
+              0.3731763325901154, -0.4570457994644658, 1.445305721320277,
+              -0.5900435899266435)
+        result = result + c3[0] * y[..., None] * (3 * x * x - y * y)[..., None] * coeffs[..., 9, :]
+        result = result + c3[1] * (x * y * z)[..., None] * coeffs[..., 10, :]
+        result = result + (
+            c3[2]
+            * y[..., None]
+            * (4 * z * z - x * x - y * y)[..., None]
+            * coeffs[..., 11, :]
+        )
+        result = result + (
+            c3[3]
+            * z[..., None]
+            * (2 * z * z - 3 * x * x - 3 * y * y)[..., None]
+            * coeffs[..., 12, :]
+        )
+        result = result + (
+            c3[4]
+            * x[..., None]
+            * (4 * z * z - x * x - y * y)[..., None]
+            * coeffs[..., 13, :]
+        )
+        result = result + c3[5] * z[..., None] * (x * x - y * y)[..., None] * coeffs[..., 14, :]
+        result = result + c3[6] * x[..., None] * (x * x - 3 * y * y)[..., None] * coeffs[..., 15, :]
+    return (result + 0.5).clamp_min(0.0)
+
+
+def _validate_cuda_float(name: str, tensor: torch.Tensor) -> None:
+    if not tensor.is_cuda or tensor.dtype != torch.float32:
+        raise ValueError(f"{name} must be a float32 CUDA tensor")
+
+
+def rasterization(
+    means: torch.Tensor,
+    quats: torch.Tensor | None,
+    scales: torch.Tensor | None,
+    opacities: torch.Tensor,
+    colors: torch.Tensor,
+    viewmats: torch.Tensor,
+    Ks: torch.Tensor,
+    width: int,
+    height: int,
+    *,
+    backgrounds: torch.Tensor | None = None,
+    near_plane: float = 0.01,
+    far_plane: float = 1e10,
+    radius_clip: float = 0.0,
+    sh_degree: int | None = None,
+    packed: bool = False,
+    render_mode: RenderMode = "RGB",
+    covars: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, dict[str, object]]:
+    """Render arbitrary batches of scenes and cameras in one fused pipeline.
+
+    Leading dimensions identify independent scenes, while ``C`` in the camera
+    tensors identifies viewpoints that share the corresponding scene.
+    """
+
+    if render_mode not in {"RGB", "D", "ED", "RGB+D"}:
+        raise ValueError("render_mode must be RGB, D, ED, or RGB+D")
+    if width <= 0 or height <= 0 or near_plane < 0 or far_plane <= near_plane:
+        raise ValueError("invalid image dimensions or clipping planes")
+    for name, tensor in {
+        "means": means, "opacities": opacities, "colors": colors,
+        "viewmats": viewmats, "Ks": Ks,
+    }.items():
+        _validate_cuda_float(name, tensor)
+        if tensor.device != means.device:
+            raise ValueError(f"{name} must be on {means.device}")
+    batch_dims = means.shape[:-2]
+    if means.shape[-1] != 3:
+        raise ValueError("means must have shape [..., N, 3]")
+    n = means.shape[-2]
+    if opacities.shape != batch_dims + (n,):
+        raise ValueError("opacities must have shape [..., N]")
+    if viewmats.shape[:-3] != batch_dims or viewmats.shape[-2:] != (4, 4):
+        raise ValueError("viewmats must have shape [..., C, 4, 4]")
+    camera_count = viewmats.shape[-3]
+    if camera_count < 1:
+        raise ValueError("at least one camera is required")
+    if Ks.shape != batch_dims + (camera_count, 3, 3):
+        raise ValueError("Ks must have shape [..., C, 3, 3]")
+    if covars is None:
+        if quats is None or scales is None:
+            raise ValueError("provide quats/scales or covars")
+        _validate_cuda_float("quats", quats)
+        _validate_cuda_float("scales", scales)
+        if quats.device != means.device or scales.device != means.device:
+            raise ValueError("quats and scales must be on the means device")
+        if quats.shape != batch_dims + (n, 4) or scales.shape != batch_dims + (n, 3):
+            raise ValueError("quats/scales have incompatible shapes")
+        rotations = _quaternion_to_matrix(quats)
+        covars = rotations @ torch.diag_embed(scales.square()) @ rotations.transpose(-1, -2)
+    else:
+        _validate_cuda_float("covars", covars)
+        if covars.device != means.device:
+            raise ValueError("covars must be on the means device")
+        if covars.shape != batch_dims + (n, 3, 3):
+            raise ValueError("covars must have shape [..., N, 3, 3]")
+
+    b = math.prod(batch_dims) if batch_dims else 1
+    means_b = means.reshape(b, n, 3)
+    covars_b = covars.reshape(b, n, 3, 3)
+    # Camera parameters intentionally act as constants in this release.
+    views_b = viewmats.detach().reshape(b, camera_count, 4, 4)
+    intrinsics_b = Ks.detach().reshape(b, camera_count, 3, 3)
+    rotation = views_b[..., :3, :3]
+    translation = views_b[..., :3, 3]
+    means_camera = torch.einsum("bcij,bnj->bcni", rotation, means_b) + translation[:, :, None, :]
+    covars_camera = torch.einsum(
+        "bcij,bnjk,bclk->bcnil", rotation, covars_b, rotation
+    )
+    x, y, z = means_camera.unbind(-1)
+    safe_z = torch.where(
+        z.abs() >= 1e-7,
+        z,
+        torch.where(z < 0, -torch.full_like(z, 1e-7), torch.full_like(z, 1e-7)),
+    )
+    fx = intrinsics_b[..., 0, 0, None]
+    fy = intrinsics_b[..., 1, 1, None]
+    cx = intrinsics_b[..., 0, 2, None]
+    cy = intrinsics_b[..., 1, 2, None]
+    means2d = torch.stack((fx * x / safe_z + cx, fy * y / safe_z + cy), dim=-1)
+    zeros = torch.zeros_like(safe_z)
+    jacobian = torch.stack(
+        (fx / safe_z, zeros, -fx * x / safe_z.square(),
+         zeros, fy / safe_z, -fy * y / safe_z.square()), dim=-1
+    ).reshape(b, camera_count, n, 2, 3)
+    covars2d = jacobian @ covars_camera @ jacobian.transpose(-1, -2)
+    # Closed-form symmetric 2x2 eigendecomposition avoids a cuSolver launch
+    # over B*C*N tiny matrices and remains efficient for large Gaussian sets.
+    cov_xx = covars2d[..., 0, 0]
+    cov_xy = covars2d[..., 0, 1]
+    cov_yy = covars2d[..., 1, 1]
+    half_trace = 0.5 * (cov_xx + cov_yy)
+    root = torch.sqrt((0.5 * (cov_xx - cov_yy)).square() + cov_xy.square())
+    lambda_max = (half_trace + root).clamp_min(1e-8)
+    lambda_min = (half_trace - root).clamp_min(1e-8)
+    vector_x = cov_xy
+    vector_y = lambda_max - cov_xx
+    vector_norm = torch.sqrt(vector_x.square() + vector_y.square())
+    fallback_x = (cov_xx >= cov_yy).to(cov_xx.dtype)
+    fallback_y = 1.0 - fallback_x
+    safe_norm = vector_norm.clamp_min(1e-12)
+    vector_x = torch.where(vector_norm > 1e-12, vector_x / safe_norm, fallback_x)
+    vector_y = torch.where(vector_norm > 1e-12, vector_y / safe_norm, fallback_y)
+    basis = torch.stack((vector_x, vector_y, -vector_y, vector_x), dim=-1)
+    sigmas = torch.stack((lambda_max.sqrt(), lambda_min.sqrt()), dim=-1)
+    radii = torch.ceil(3.0 * sigmas[..., 0]).to(torch.int32)
+    visible = (z > near_plane) & (z < far_plane) & (radii > radius_clip)
+    visible &= means2d[..., 0] + radii >= 0
+    visible &= means2d[..., 0] - radii < width
+    visible &= means2d[..., 1] + radii >= 0
+    visible &= means2d[..., 1] - radii < height
+    radii = torch.where(visible, radii, torch.zeros_like(radii))
+
+    if sh_degree is not None:
+        if (
+            colors.ndim != len(batch_dims) + 3
+            or colors.shape[:-2] != batch_dims + (n,)
+        ):
+            raise ValueError("SH colors must have shape [..., N, K, D]")
+        camera_centers = -torch.einsum(
+            "bcji,bcj->bci", rotation, translation
+        )
+        directions = torch.nn.functional.normalize(
+            means_b[:, None, :, :] - camera_centers[:, :, None, :], dim=-1
+        )
+        coeffs = colors.reshape(b, n, colors.shape[-2], colors.shape[-1])[:, None]
+        projected_colors = _evaluate_sh(sh_degree, coeffs, directions)
+    elif colors.ndim == len(batch_dims) + 2 and colors.shape[:-1] == batch_dims + (n,):
+        projected_colors = colors.reshape(b, 1, n, colors.shape[-1]).expand(
+            b, camera_count, n, colors.shape[-1]
+        )
+    elif (
+        colors.ndim == len(batch_dims) + 3
+        and colors.shape[:-2] == batch_dims + (camera_count,)
+        and colors.shape[-2] == n
+    ):
+        projected_colors = colors.reshape(b, camera_count, n, colors.shape[-1])
+    else:
+        raise ValueError("colors must have shape [..., N, D] or [..., C, N, D]")
+    channels = projected_colors.shape[-1]
+    if channels < 1:
+        raise ValueError("colors must contain at least one feature channel")
+    if backgrounds is None:
+        backgrounds_b = means.new_zeros((b, camera_count, channels))
+    else:
+        _validate_cuda_float("backgrounds", backgrounds)
+        if backgrounds.device != means.device:
+            raise ValueError("backgrounds must be on the means device")
+        if backgrounds.shape != batch_dims + (camera_count, channels):
+            raise ValueError("backgrounds must have shape [..., C, D]")
+        backgrounds_b = backgrounds.reshape(b, camera_count, channels)
+
+    image_count = b * camera_count
+    dense_image_ids = torch.arange(
+        image_count, device=means.device, dtype=torch.int64
+    )[:, None].expand(image_count, n)
+    dense_gaussian_ids = torch.arange(
+        n, device=means.device, dtype=torch.int64
+    )[None].expand(image_count, n)
+    flat_visible = visible.reshape(-1)
+    if packed:
+        selected = flat_visible.nonzero(as_tuple=False).squeeze(-1)
+    else:
+        selected = torch.arange(image_count * n, device=means.device)
+    def select(value: torch.Tensor) -> torch.Tensor:
+        return value.reshape(image_count * n, *value.shape[3:]).index_select(0, selected)
+
+    selected_means = select(means2d)
+    selected_basis = select(basis)
+    selected_sigmas = select(sigmas)
+    selected_depths = z.reshape(-1).index_select(0, selected)
+    selected_radii = radii.reshape(-1).index_select(0, selected)
+    selected_colors = select(projected_colors)
+    selected_opacities = (
+        opacities.reshape(b, 1, n)
+        .expand(b, camera_count, n)
+        .reshape(-1)
+        .index_select(0, selected)
+    )
+    image_ids = dense_image_ids.reshape(-1).index_select(0, selected)
+    gaussian_ids = dense_gaussian_ids.reshape(-1).index_select(0, selected)
+    rendered_chunks = []
+    alpha = depth = None
+    # The CUDA tile kernel keeps up to 32 channels in registers/shared memory.
+    # Larger feature vectors reuse the same fused image batch in channel chunks.
+    for channel_start in range(0, channels, 32):
+        channel_end = min(channel_start + 32, channels)
+        rendered_chunk, chunk_alpha, chunk_depth = _RasterizeProjected.apply(
+            selected_means.contiguous(), selected_basis.contiguous(), selected_sigmas.contiguous(),
+            selected_depths.contiguous(), selected_radii.contiguous(),
+            selected_colors[:, channel_start:channel_end].contiguous(),
+            selected_opacities.contiguous(), image_ids.contiguous(), gaussian_ids.contiguous(),
+            backgrounds_b.reshape(image_count, channels)[:, channel_start:channel_end].contiguous(),
+            width, height,
+        )
+        rendered_chunks.append(rendered_chunk)
+        if alpha is None:
+            alpha, depth = chunk_alpha, chunk_depth
+    rendered = torch.cat(rendered_chunks, dim=-1)
+    assert alpha is not None and depth is not None
+    rendered = rendered.reshape(batch_dims + (camera_count, height, width, channels))
+    alpha = alpha.reshape(batch_dims + (camera_count, height, width, 1))
+    depth = depth.reshape(batch_dims + (camera_count, height, width, 1))
+    if render_mode == "D":
+        rendered = depth
+    elif render_mode == "ED":
+        rendered = depth / alpha.clamp_min(1e-10)
+    elif render_mode == "RGB+D":
+        rendered = torch.cat((rendered, depth), dim=-1)
+    meta: dict[str, object] = {
+        "batch_ids": image_ids.div(camera_count, rounding_mode="floor") if packed else None,
+        "camera_ids": image_ids.remainder(camera_count) if packed else None,
+        "gaussian_ids": gaussian_ids if packed else None,
+        "radii": selected_radii if packed else radii.reshape(batch_dims + (camera_count, n)),
+        "means2d": selected_means if packed else means2d.reshape(batch_dims + (camera_count, n, 2)),
+        "depths": selected_depths if packed else z.reshape(batch_dims + (camera_count, n)),
+        "packed": packed,
+        "n_batches": b,
+        "n_cameras": camera_count,
+    }
+    return rendered, alpha, meta
