@@ -352,6 +352,10 @@ def rasterization(
         )
         coeffs = colors.reshape(b, n, colors.shape[-2], colors.shape[-1])[:, None]
         projected_colors = _evaluate_sh(sh_degree, coeffs, directions)
+        if projected_colors.shape[1] == 1 and camera_count > 1:
+            projected_colors = projected_colors.expand(
+                b, camera_count, n, projected_colors.shape[-1]
+            )
     elif colors.ndim == len(batch_dims) + 2 and colors.shape[:-1] == batch_dims + (n,):
         projected_colors = colors.reshape(b, 1, n, colors.shape[-1]).expand(
             b, camera_count, n, colors.shape[-1]

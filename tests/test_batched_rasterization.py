@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import pytest
 import torch
 
 from analytical_gaussian_rasterization import rasterization
@@ -67,6 +68,118 @@ def _render(values: dict[str, torch.Tensor], packed: bool):
         packed=packed,
         render_mode="RGB+D",
     )
+
+
+def sh_inputs() -> dict[str, torch.Tensor]:
+    """Create differentiable degree-zero SH inputs for two scenes."""
+
+    values = _inputs()
+    values["colors"] = torch.rand(2, 11, 4, 3, device="cuda") * 0.05
+    for name in ("means", "quats", "scales", "opacities", "colors"):
+        values[name] = values[name].detach().clone().requires_grad_(True)
+    return values
+
+
+def render_sh(values: dict[str, torch.Tensor], packed: bool):
+    """Render degree-zero SH colors through the fused rasterizer."""
+
+    return rasterization(
+        values["means"],
+        values["quats"],
+        values["scales"],
+        values["opacities"],
+        values["colors"],
+        values["viewmats"],
+        values["Ks"],
+        32,
+        32,
+        backgrounds=values["backgrounds"],
+        sh_degree=0,
+        packed=packed,
+        render_mode="RGB+D",
+    )
+
+
+@pytest.mark.parametrize("packed", [False, True])
+def test_degree_zero_sh_fused_batch_matches_repeated_rasterization(packed: bool) -> None:
+    """Match fused degree-zero SH rendering, metadata, and gradients to a loop."""
+
+    if not torch.cuda.is_available():
+        raise RuntimeError("This integration test requires CUDA.")
+
+    gradient_names = ("means", "quats", "scales", "opacities", "colors")
+    fused_inputs = sh_inputs()
+    fused_color, fused_alpha, fused_meta = render_sh(fused_inputs, packed)
+    (fused_color.square().mean() + fused_alpha.square().mean()).backward()
+    fused_grads = {
+        name: fused_inputs[name].grad.detach().clone() for name in gradient_names
+    }
+
+    loop_inputs = sh_inputs()
+    loop_colors, loop_alphas = [], []
+    loop_means2d, loop_radii = [], []
+    loop_batch_ids, loop_camera_ids, loop_gaussian_ids = [], [], []
+    for batch_index in range(2):
+        scene_colors, scene_alphas = [], []
+        for camera_index in range(3):
+            color, alpha, meta = rasterization(
+                loop_inputs["means"][batch_index],
+                loop_inputs["quats"][batch_index],
+                loop_inputs["scales"][batch_index],
+                loop_inputs["opacities"][batch_index],
+                loop_inputs["colors"][batch_index],
+                loop_inputs["viewmats"][batch_index, camera_index : camera_index + 1],
+                loop_inputs["Ks"][batch_index, camera_index : camera_index + 1],
+                32,
+                32,
+                backgrounds=loop_inputs["backgrounds"][
+                    batch_index, camera_index : camera_index + 1
+                ],
+                sh_degree=0,
+                packed=packed,
+                render_mode="RGB+D",
+            )
+            scene_colors.append(color[0])
+            scene_alphas.append(alpha[0])
+            if packed:
+                gaussian_ids = meta["gaussian_ids"]
+                assert isinstance(gaussian_ids, torch.Tensor)
+                loop_means2d.append(meta["means2d"])
+                loop_radii.append(meta["radii"])
+                loop_gaussian_ids.append(gaussian_ids)
+                loop_batch_ids.append(torch.full_like(gaussian_ids, batch_index))
+                loop_camera_ids.append(torch.full_like(gaussian_ids, camera_index))
+            else:
+                loop_means2d.append(meta["means2d"][0])
+                loop_radii.append(meta["radii"][0])
+        loop_colors.append(torch.stack(scene_colors))
+        loop_alphas.append(torch.stack(scene_alphas))
+    loop_color = torch.stack(loop_colors)
+    loop_alpha = torch.stack(loop_alphas)
+    (loop_color.square().mean() + loop_alpha.square().mean()).backward()
+
+    torch.testing.assert_close(fused_color, loop_color, rtol=2e-5, atol=2e-6)
+    torch.testing.assert_close(fused_alpha, loop_alpha, rtol=2e-5, atol=2e-6)
+    if packed:
+        torch.testing.assert_close(fused_meta["means2d"], torch.cat(loop_means2d))
+        torch.testing.assert_close(fused_meta["radii"], torch.cat(loop_radii))
+        torch.testing.assert_close(fused_meta["batch_ids"], torch.cat(loop_batch_ids))
+        torch.testing.assert_close(fused_meta["camera_ids"], torch.cat(loop_camera_ids))
+        torch.testing.assert_close(fused_meta["gaussian_ids"], torch.cat(loop_gaussian_ids))
+    else:
+        torch.testing.assert_close(
+            fused_meta["means2d"], torch.stack(loop_means2d).reshape(2, 3, 11, 2)
+        )
+        torch.testing.assert_close(
+            fused_meta["radii"], torch.stack(loop_radii).reshape(2, 3, 11)
+        )
+        assert fused_meta["batch_ids"] is None
+        assert fused_meta["camera_ids"] is None
+        assert fused_meta["gaussian_ids"] is None
+    for name, fused_grad in fused_grads.items():
+        loop_grad = loop_inputs[name].grad
+        assert loop_grad is not None and torch.isfinite(loop_grad).all()
+        torch.testing.assert_close(fused_grad, loop_grad, rtol=1e-3, atol=1e-5)
 
 
 def test_fused_batched_rasterization_matches_single_render_loop() -> None:

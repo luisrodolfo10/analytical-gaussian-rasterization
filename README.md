@@ -10,6 +10,9 @@ as `analytical_gaussian_rasterization`. It is intentionally distinct from
 `diff-gaussian-rasterization`, so both implementations can be installed in the
 same environment.
 
+For the repository workflow used to develop and release this package, see the
+[practical Git command reference](GIT_COMMANDS.md).
+
 > **License:** this code inherits the Inria/MPII Gaussian Splatting license and
 > is restricted to non-commercial research and evaluation. Read
 > [LICENSE.md](LICENSE.md) before using or redistributing it.
@@ -27,16 +30,16 @@ There is no CPU fallback and no just-in-time compilation during import.
 
 ## Installation
 
-### Install release v0.2.0
+### Install release v0.2.1
 
-Pin the rasterizer to the `v0.2.0` Git tag in a consuming project's
+Pin the rasterizer to the `v0.2.1` Git tag in a consuming project's
 `pyproject.toml`:
 
 ```toml
 [project]
 dependencies = [
   "torch>=2.0",
-  "analytical-gaussian-rasterization @ git+https://github.com/luisrodolfo10/analytical-gaussian-rasterization.git@v0.2.0",
+  "analytical-gaussian-rasterization @ git+https://github.com/luisrodolfo10/analytical-gaussian-rasterization.git@v0.2.1",
 ]
 ```
 
@@ -46,7 +49,7 @@ For a private repository accessed through SSH, use:
 [project]
 dependencies = [
   "torch>=2.0",
-  "analytical-gaussian-rasterization @ git+ssh://git@github.com/luisrodolfo10/analytical-gaussian-rasterization.git@v0.2.0",
+  "analytical-gaussian-rasterization @ git+ssh://git@github.com/luisrodolfo10/analytical-gaussian-rasterization.git@v0.2.1",
 ]
 ```
 
@@ -59,7 +62,7 @@ python -m pip install .
 Before using either dependency declaration, publish the local release tag:
 
 ```bash
-git push origin refs/tags/v0.2.0
+git push origin refs/tags/v0.2.1
 ```
 
 To install another published commit directly from GitHub:
@@ -112,7 +115,7 @@ analytical-gaussian-rasterization = [
 
 [[tool.uv.dependency-metadata]]
 name = "analytical-gaussian-rasterization"
-version = "0.2.0"
+version = "0.2.1"
 requires-dist = ["torch"]
 ```
 
