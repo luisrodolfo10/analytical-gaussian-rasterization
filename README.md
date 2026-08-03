@@ -17,6 +17,13 @@ For the repository workflow used to develop and release this package, see the
 > is restricted to non-commercial research and evaluation. Read
 > [LICENSE.md](LICENSE.md) before using or redistributing it.
 
+## Release notes
+
+### v0.2.2
+
+- Fix non-finite backward gradients for empty renders and isotropic projected
+  Gaussians in the fused rasterizer.
+
 ## Requirements
 
 - Linux
@@ -30,16 +37,16 @@ There is no CPU fallback and no just-in-time compilation during import.
 
 ## Installation
 
-### Install release v0.2.1
+### Install release v0.2.2
 
-Pin the rasterizer to the `v0.2.1` Git tag in a consuming project's
+Pin the rasterizer to the `v0.2.2` Git tag in a consuming project's
 `pyproject.toml`:
 
 ```toml
 [project]
 dependencies = [
   "torch>=2.0",
-  "analytical-gaussian-rasterization @ git+https://github.com/luisrodolfo10/analytical-gaussian-rasterization.git@v0.2.1",
+  "analytical-gaussian-rasterization @ git+https://github.com/luisrodolfo10/analytical-gaussian-rasterization.git@v0.2.2",
 ]
 ```
 
@@ -49,7 +56,7 @@ For a private repository accessed through SSH, use:
 [project]
 dependencies = [
   "torch>=2.0",
-  "analytical-gaussian-rasterization @ git+ssh://git@github.com/luisrodolfo10/analytical-gaussian-rasterization.git@v0.2.1",
+  "analytical-gaussian-rasterization @ git+ssh://git@github.com/luisrodolfo10/analytical-gaussian-rasterization.git@v0.2.2",
 ]
 ```
 
@@ -62,7 +69,7 @@ python -m pip install .
 Before using either dependency declaration, publish the local release tag:
 
 ```bash
-git push origin refs/tags/v0.2.1
+git push origin refs/tags/v0.2.2
 ```
 
 To install another published commit directly from GitHub:
@@ -115,7 +122,7 @@ analytical-gaussian-rasterization = [
 
 [[tool.uv.dependency-metadata]]
 name = "analytical-gaussian-rasterization"
-version = "0.2.1"
+version = "0.2.2"
 requires-dist = ["torch"]
 ```
 

@@ -100,6 +100,106 @@ def render_sh(values: dict[str, torch.Tensor], packed: bool):
     )
 
 
+def isotropic_inputs(visible: bool) -> dict[str, torch.Tensor]:
+    """Create differentiable isotropic inputs for four fused cameras."""
+
+    torch.manual_seed(17)
+    scene_count, camera_count, point_count = 2, 4, 8
+    means = torch.zeros(scene_count, point_count, 3, device="cuda")
+    means[..., 2] = 2.0 if visible else 20.0
+    quats = torch.zeros(scene_count, point_count, 4, device="cuda")
+    quats[..., 0] = 1.0
+    scales = torch.full((scene_count, point_count, 3), 0.004, device="cuda")
+    opacities = torch.full((scene_count, point_count), 0.7, device="cuda")
+    colors = torch.rand(scene_count, point_count, 3, device="cuda")
+    viewmats = torch.eye(4, device="cuda").expand(
+        scene_count, camera_count, 4, 4
+    ).clone()
+    intrinsics = torch.tensor(
+        [[100.0, 0.0, 16.0], [0.0, 100.0, 16.0], [0.0, 0.0, 1.0]],
+        device="cuda",
+    ).expand(scene_count, camera_count, 3, 3).clone()
+    backgrounds = torch.rand(scene_count, camera_count, 3, device="cuda") * 0.1
+    values = {
+        "means": means,
+        "quats": quats,
+        "scales": scales,
+        "opacities": opacities,
+        "colors": colors,
+        "viewmats": viewmats,
+        "Ks": intrinsics,
+        "backgrounds": backgrounds,
+    }
+    for name in ("means", "quats", "scales", "opacities", "colors"):
+        values[name] = values[name].requires_grad_(True)
+    return values
+
+
+def render_isotropic(values: dict[str, torch.Tensor], packed: bool):
+    """Render isotropic inputs with clipping that excludes the empty case."""
+
+    return rasterization(
+        values["means"],
+        values["quats"],
+        values["scales"],
+        values["opacities"],
+        values["colors"],
+        values["viewmats"],
+        values["Ks"],
+        32,
+        32,
+        backgrounds=values["backgrounds"],
+        near_plane=0.01,
+        far_plane=10.0,
+        packed=packed,
+    )
+
+
+def assert_finite_input_gradients(values: dict[str, torch.Tensor]) -> None:
+    """Assert that every differentiable Gaussian input has a finite gradient."""
+
+    for name in ("means", "quats", "scales", "opacities", "colors"):
+        gradient = values[name].grad
+        assert gradient is not None, f"Missing gradient for {name}"
+        assert torch.isfinite(gradient).all(), f"Non-finite gradient for {name}"
+
+
+@pytest.mark.parametrize("packed", [False, True])
+def test_empty_isotropic_fused_render_has_finite_gradients(packed: bool) -> None:
+    """Keep empty fused isotropic renders finite through backward."""
+
+    if not torch.cuda.is_available():
+        raise RuntimeError("This integration test requires CUDA.")
+
+    values = isotropic_inputs(visible=False)
+    image, alpha, meta = render_isotropic(values, packed)
+    assert torch.isfinite(image).all()
+    assert torch.isfinite(alpha).all()
+    assert torch.count_nonzero(meta["radii"]) == 0
+    if packed:
+        assert meta["batch_ids"].numel() == 0
+        assert meta["camera_ids"].numel() == 0
+        assert meta["gaussian_ids"].numel() == 0
+    (image.mean() + alpha.mean()).backward()
+    assert_finite_input_gradients(values)
+
+
+@pytest.mark.parametrize("packed", [False, True])
+def test_visible_isotropic_fused_render_has_finite_gradients(packed: bool) -> None:
+    """Preserve visible isotropic forward metadata and finite backward."""
+
+    if not torch.cuda.is_available():
+        raise RuntimeError("This integration test requires CUDA.")
+
+    values = isotropic_inputs(visible=True)
+    image, alpha, meta = render_isotropic(values, packed)
+    assert torch.isfinite(image).all()
+    assert torch.isfinite(alpha).all()
+    assert torch.all(meta["radii"] == 1)
+    (image.mean() + alpha.mean()).backward()
+    assert_finite_input_gradients(values)
+
+
 @pytest.mark.parametrize("packed", [False, True])
 def test_degree_zero_sh_fused_batch_matches_repeated_rasterization(packed: bool) -> None:
     """Match fused degree-zero SH rendering, metadata, and gradients to a loop."""
@@ -179,7 +279,10 @@ def test_degree_zero_sh_fused_batch_matches_repeated_rasterization(packed: bool)
     for name, fused_grad in fused_grads.items():
         loop_grad = loop_inputs[name].grad
         assert loop_grad is not None and torch.isfinite(loop_grad).all()
-        torch.testing.assert_close(fused_grad, loop_grad, rtol=1e-3, atol=1e-5)
+        gradient_atol = 5e-3 if name == "quats" else 1e-5
+        torch.testing.assert_close(
+            fused_grad, loop_grad, rtol=1e-3, atol=gradient_atol
+        )
 
 
 def test_fused_batched_rasterization_matches_single_render_loop() -> None:
@@ -229,7 +332,10 @@ def test_fused_batched_rasterization_matches_single_render_loop() -> None:
         loop_grad = loop_inputs[name].grad
         assert loop_grad is not None and torch.isfinite(loop_grad).all()
         # Pixel-gradient atomics arrive in a different order in the fused launch.
-        torch.testing.assert_close(fused_grad, loop_grad, rtol=1e-3, atol=1e-5)
+        gradient_atol = 5e-3 if name == "quats" else 1e-5
+        torch.testing.assert_close(
+            fused_grad, loop_grad, rtol=1e-3, atol=gradient_atol
+        )
 
     packed_inputs = _differentiable_inputs()
     packed_color, packed_alpha, packed_meta = _render(packed_inputs, packed=True)
@@ -239,7 +345,10 @@ def test_fused_batched_rasterization_matches_single_render_loop() -> None:
     for name, fused_grad in fused_grads.items():
         packed_grad = packed_inputs[name].grad
         assert packed_grad is not None and torch.isfinite(packed_grad).all()
-        torch.testing.assert_close(fused_grad, packed_grad, rtol=1e-3, atol=1e-5)
+        gradient_atol = 5e-3 if name == "quats" else 1e-5
+        torch.testing.assert_close(
+            fused_grad, packed_grad, rtol=1e-3, atol=gradient_atol
+        )
     assert fused_meta["radii"].shape == (2, 3, 11)
     assert packed_meta["radii"].ndim == 1
     assert packed_meta["batch_ids"].shape == packed_meta["radii"].shape

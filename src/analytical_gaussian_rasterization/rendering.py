@@ -317,17 +317,22 @@ def rasterization(
     cov_xy = covars2d[..., 0, 1]
     cov_yy = covars2d[..., 1, 1]
     half_trace = 0.5 * (cov_xx + cov_yy)
-    root = torch.sqrt((0.5 * (cov_xx - cov_yy)).square() + cov_xy.square())
+    discriminant = (0.5 * (cov_xx - cov_yy)).square() + cov_xy.square()
+    # The epsilon is in covariance-squared units and only affects degenerate
+    # eigenvalues below the existing 1e-8 covariance floor.
+    root = torch.sqrt(discriminant.clamp_min(1e-20))
     lambda_max = (half_trace + root).clamp_min(1e-8)
     lambda_min = (half_trace - root).clamp_min(1e-8)
     vector_x = cov_xy
     vector_y = lambda_max - cov_xx
-    vector_norm = torch.sqrt(vector_x.square() + vector_y.square())
+    vector_norm_squared = vector_x.square() + vector_y.square()
+    # Keep the existing 1e-12 eigenvector fallback while avoiding sqrt(0).
+    vector_norm = torch.sqrt(vector_norm_squared.clamp_min(1e-24))
     fallback_x = (cov_xx >= cov_yy).to(cov_xx.dtype)
     fallback_y = 1.0 - fallback_x
-    safe_norm = vector_norm.clamp_min(1e-12)
-    vector_x = torch.where(vector_norm > 1e-12, vector_x / safe_norm, fallback_x)
-    vector_y = torch.where(vector_norm > 1e-12, vector_y / safe_norm, fallback_y)
+    has_eigenvector = vector_norm_squared > 1e-24
+    vector_x = torch.where(has_eigenvector, vector_x / vector_norm, fallback_x)
+    vector_y = torch.where(has_eigenvector, vector_y / vector_norm, fallback_y)
     basis = torch.stack((vector_x, vector_y, -vector_y, vector_x), dim=-1)
     sigmas = torch.stack((lambda_max.sqrt(), lambda_min.sqrt()), dim=-1)
     radii = torch.ceil(3.0 * sigmas[..., 0]).to(torch.int32)
