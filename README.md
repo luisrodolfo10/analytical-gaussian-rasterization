@@ -319,9 +319,21 @@ and redistribution terms.
 ## Provenance and citation
 
 This implementation was extracted from the analytical rasterizer used by
-[UMA](https://github.com/kv2000/UMA) and is derived from the differentiable
-rasterizer released with *3D Gaussian Splatting for Real-Time Radiance Field
-Rendering*:
+[UMA](https://github.com/kv2000/UMA):
+
+```bibtex
+@article{zhu2026uma,
+  title={UMA: Ultra-detailed Human Avatars via Multi-level Surface Alignment},
+  author={Zhu, Heming and Sun, Guoxing and Theobalt, Christian and Habermann, Marc},
+  journal={ACM Transactions on Graphics},
+  publisher={Association for Computing Machinery},
+  year={2026},
+  doi={10.1145/3829365}
+}
+```
+
+It is also derived from the differentiable rasterizer released with *3D
+Gaussian Splatting for Real-Time Radiance Field Rendering*:
 
 ```bibtex
 @Article{kerbl3Dgaussians,
