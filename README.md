@@ -319,7 +319,8 @@ and redistribution terms.
 ## Provenance and citation
 
 This implementation was extracted from the analytical rasterizer used by
-[UMA](https://github.com/kv2000/UMA):
+[UMA](https://github.com/kv2000/UMA). If you use this implementation or find
+it useful in your research, please cite the original UMA paper:
 
 ```bibtex
 @article{zhu2026uma,
