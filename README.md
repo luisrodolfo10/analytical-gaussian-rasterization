@@ -10,9 +10,6 @@ as `analytical_gaussian_rasterization`. It is intentionally distinct from
 `diff-gaussian-rasterization`, so both implementations can be installed in the
 same environment.
 
-For the repository workflow used to develop and release this package, see the
-[practical Git command reference](GIT_COMMANDS.md).
-
 > **License:** this code inherits the Inria/MPII Gaussian Splatting license and
 > is restricted to non-commercial research and evaluation. Read
 > [LICENSE.md](LICENSE.md) before using or redistributing it.
