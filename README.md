@@ -63,12 +63,6 @@ Then install the consuming project:
 python -m pip install .
 ```
 
-To install another published commit directly from GitHub:
-
-```bash
-pip install "analytical-gaussian-rasterization @ git+https://github.com/<owner>/<repo>.git@<commit>"
-```
-
 For reproducible projects, declare the same direct reference in
 `pyproject.toml`:
 
