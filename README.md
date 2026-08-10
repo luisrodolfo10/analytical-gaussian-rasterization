@@ -47,16 +47,6 @@ dependencies = [
 ]
 ```
 
-For a private repository accessed through SSH, use:
-
-```toml
-[project]
-dependencies = [
-  "torch>=2.0",
-  "analytical-gaussian-rasterization @ git+ssh://git@github.com/luisrodolfo10/analytical-gaussian-rasterization.git@v0.2.2",
-]
-```
-
 Then install the consuming project:
 
 ```bash
