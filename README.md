@@ -63,12 +63,6 @@ Then install the consuming project:
 python -m pip install .
 ```
 
-Before using either dependency declaration, publish the local release tag:
-
-```bash
-git push origin refs/tags/v0.2.2
-```
-
 To install another published commit directly from GitHub:
 
 ```bash
@@ -92,12 +86,6 @@ installation, install the build tools first and disable build isolation:
 ```bash
 python -m pip install setuptools wheel ninja torch
 python -m pip install --no-build-isolation .
-```
-
-For local development:
-
-```bash
-python -m pip install --no-build-isolation -e ".[test]"
 ```
 
 ### uv projects
