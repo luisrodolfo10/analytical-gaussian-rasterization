@@ -54,16 +54,6 @@ Then install the consuming project:
 python -m pip install .
 ```
 
-For reproducible projects, declare the same direct reference in
-`pyproject.toml`:
-
-```toml
-[project]
-dependencies = [
-  "analytical-gaussian-rasterization @ git+https://github.com/<owner>/<repo>.git@<commit>",
-]
-```
-
 The project supports standard PEP 517 isolated builds. If PyTorch is already
 installed and you want to guarantee that the extension builds against that exact
 installation, install the build tools first and disable build isolation:
