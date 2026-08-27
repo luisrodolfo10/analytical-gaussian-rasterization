@@ -141,6 +141,108 @@ Dense mode is the fastest default. `packed=True` compacts invisible
 image/Gaussian pairs before tile intersection and exposes packed `batch_ids`,
 `camera_ids`, `gaussian_ids`, radii, and projected means in `meta`.
 
+### Sparse selected-pixel rendering
+
+Pass `pixel_indices` to render only a fixed set of flattened pixel positions
+per camera. A position is `pixel_id = y * width + x`; indices must be unique
+within each image. Sparse mode returns no dense image: features have shape
+`[..., C, P, D]` and alpha has shape `[..., C, P, 1]`, where `P` is the number
+of requested pixels per camera.
+
+```python
+pixel_indices = torch.tensor(
+    [[[0, 17, 144], [31, 48, 257]]], device="cuda", dtype=torch.int64
+)  # [B, C, P]
+
+features, alpha, meta = rasterization(
+    means, quats, scales, opacities, colors, viewmats, intrinsics, width, height,
+    pixel_indices=pixel_indices,
+    render_mode="RGB+D",
+)
+# features: [B, C, P, 4] for RGB+D; alpha: [B, C, P, 1]
+```
+
+Sparse mode uses the same analytical CDF integration and front-to-back
+compositing equations as dense mode. It is **not** a reduced-quality image
+renderer: each returned entry is the dense rasterizer's value at that exact
+pixel. Pixels not present in `pixel_indices` are intentionally absent rather
+than rendered as black or approximated.
+
+```mermaid
+flowchart LR
+    P[pixel_indices] --> T[CUDA pixel sort\nand active tile lookup]
+    M[means, quaternions/scales\nor covariance, cameras] --> C[Detached CUDA culling]
+    T --> C
+    C --> Q[compact active pair IDs\nQ Gaussian-camera pairs]
+    Q --> G[Build covariance and project\ndifferentiably only Q pairs]
+    T --> R[Active-tile compositor]
+    G --> R
+    R --> O[compact selected-pixel outputs\nand gradients]
+```
+
+The culling decision is discrete: it uses the same projection, radius, clipping,
+and tile-bound formulas as the renderer, then retains a pair only when its tile
+bounds overlap a selected tile. The active pair IDs gather the original means,
+covariances, colors, opacities, and camera data. PyTorch's advanced-index
+backward scatters compact-pair gradients back to the original Gaussian tensors.
+Dense mode does not enter this pipeline.
+
+For quaternion/scale inputs, sparse mode first builds a temporary covariance
+from detached tensors solely for culling. Once culling produces `Q` active
+Gaussian-camera pairs, it gathers `Q` quaternions and scales and constructs
+only `Q` differentiable covariances for projection and backward. With direct
+covariance input, it similarly uses `covars.detach()` to cull and gathers only
+the active differentiable covariances. This preserves the culling result while
+removing the dense quaternion/scale covariance autograd graph from sparse
+backward. Dense mode retains its existing full covariance construction.
+
+The pair list matters because a batched dense renderer starts from `B × C × N`
+possible Gaussian-camera projections. Sparse tile selection normally makes only
+`Q` of those pairs relevant. Projection, covariance backward, tile binning, and
+compositing then scale with the compact set instead of every visible camera pair.
+This is a rendering-system optimization: it does not alter Gaussian parameters,
+analytical integration, the loss, or the reconstruction objective. A Gaussian
+reconstruction/network benefits only when its training or evaluation procedure
+actually requests a localized pixel set; full-image quality remains the dense
+renderer’s exact quality when all pixels are requested.
+
+Selected pixel IDs must be in `[0, width × height)` and unique within every
+image. CUDA sorts `(image tile, local pixel)` keys, detects duplicates adjacent
+to one another, and reports invalid input through the existing preprocessing
+synchronization before creating any tile lookup. This keeps a full 16×16 tile
+(256 unique selected pixels) valid without risking an out-of-bounds lookup.
+
+`meta` for sparse mode is compact as well: `batch_ids`, `camera_ids`,
+`image_ids`, `gaussian_ids`, `means2d`, `radii`, `pixel_indices`, and
+`sparse=True`. This makes the pair reduction inspectable without reconstructing
+`[B, C, N]` metadata.
+
+#### Quality validation
+
+`tests/test_sparse_rasterization.py` renders a dense image, gathers selected
+pixels, and compares it with sparse RGB, alpha, and depth; it then compares
+means, quaternions, scales, opacity, and color gradients. On the deterministic
+two-batch/two-camera CUDA validation scene, the observed maximum and mean
+absolute errors were all `0.0` for RGB, alpha, depth, and those gradients. The
+test also covers multiple pixels per tile, invalid/duplicate pixel IDs, a full
+256-pixel tile, and an empty active-pair case, where sparse output correctly
+contains only the background and zero alpha.
+
+Run it with:
+
+```bash
+PYTHONPATH=src pytest -q tests/test_sparse_rasterization.py
+```
+
+The main benefit is therefore compute and memory, not an image-quality trade:
+
+- only active Gaussian-camera pairs build a differentiable projection graph and
+  receive projection backward work;
+- selected-pixel color, alpha, depth, `final_t`, and contributor state replace
+  full-resolution output/state tensors;
+- tile-local selections retain the largest pair reduction, while uniformly
+  scattered pixels can activate many tiles and reduce the speedup.
+
 ### Compatibility API
 
 ```python
@@ -263,13 +365,110 @@ Reproduce the benchmark with:
 ```bash
 python benchmarks/benchmark_batched.py \
   --batch-sizes 1 4 --points 50000 --sizes 256 512 \
-  --warmups 2 --iterations 5
+  --warmups 10 --iterations 30
 ```
 
 Append `--save-images assets` to regenerate the rendered PNGs for every
 requested resolution.
 
 GPU timings vary with power limits, thermals, clocks, and other active work.
+
+### Sparse-pixel benchmark
+
+The same benchmark also compares dense, packed, repeated, and sparse-pixel
+renders. Sparse rows use the compact `pixel_indices` API and report separate
+forward, backward, and combined CUDA-event time, peak allocated CUDA memory,
+selected pixels per image, and active 16×16 tiles per image. Its JSON output
+records the complete 256²/512² × C=1/4 matrix, benchmark arguments, GPU/driver
+state, PyTorch CUDA version, and `nvcc` toolkit version.
+
+Sparse rows also include total Gaussian-camera pairs, compact active-pair count
+and percentage, plus a diagnostic `prep/cull/proj/comp` forward breakdown for
+pixel preprocessing, active-pair culling, compact differentiable projection,
+and sparse compositing. These isolated stage timings are diagnostic and do not
+sum to the full forward time, which also includes covariance, color, and output
+assembly work.
+
+Two deterministic sparse workloads make the tile-level tradeoff explicit:
+
+- `tile-aware` activates 1%, 5%, 25%, or 100% of image tiles and selects one
+  4×4 patch (16 pixels) in each active tile.
+- `uniform` selects the identical number of unique pixels uniformly across the
+  image, then reports how many tiles that scattered budget actually activates.
+
+Tile-aware rows show the intended active-tile binning and compositing savings.
+Uniform rows show when a small pixel budget still activates many tiles and thus
+cannot avoid equivalent tile-level work. Both selections are synthetic benchmark
+inputs; they do not implement a training or HDE sampling policy.
+
+The primary 512², C=4 result below used the RTX 3060 Laptop GPU (6 GiB), driver
+595.71.05, PyTorch 2.8.0+cu128, and CUDA 12.0 `nvcc` toolkit. The JSON artifact
+records the full environment and all 256²/512² × C=1/4 results. Dense was
+72.89 ms and 150.5 MiB for this workload. `Pairs` is the compact active
+Gaussian-camera list, out of 200,000 possible pairs.
+
+| Selection | Tile budget | Pixels/image | Active tiles | Pairs | Forward | Backward | Total | Dense/sparse | Peak |
+|:--|--:|--:|--:|--:|--:|--:|--:|--:|--:|
+| tile-aware | 1% | 176 | 11 | 1,400 (0.70%) | 3.28 ms | 3.58 ms | 6.86 ms | 10.62x | 24.5 MiB |
+| uniform | 1% | 176 | 163 | 14,611 (7.31%) | 3.42 ms | 10.24 ms | 13.66 ms | 5.34x | 31.8 MiB |
+| tile-aware | 5% | 832 | 52 | 7,331 (3.67%) | 3.45 ms | 5.91 ms | 9.36 ms | 7.79x | 27.5 MiB |
+| uniform | 5% | 832 | 570 | 39,614 (19.81%) | 4.58 ms | 25.73 ms | 30.31 ms | 2.40x | 47.8 MiB |
+| tile-aware | 25% | 4,096 | 256 | 26,235 (13.12%) | 3.87 ms | 17.32 ms | 21.19 ms | 3.44x | 39.8 MiB |
+| uniform | 25% | 4,096 | 1,000 | 49,652 (24.83%) | 5.39 ms | 32.84 ms | 38.22 ms | 1.91x | 57.5 MiB |
+| tile-aware | 100% | 16,384 | 1,024 | 50,000 (25.00%) | 5.52 ms | 32.90 ms | 38.42 ms | 1.90x | 60.3 MiB |
+| uniform | 100% | 16,384 | 1,024 | 50,000 (25.00%) | 5.53 ms | 33.22 ms | 38.75 ms | 1.88x | 60.3 MiB |
+
+At the 1% tile-aware budget, the active-pair list drops to 0.70% of all pairs,
+cutting backward time from 65.80 ms to 3.58 ms and combined time by 10.62x.
+The compact covariance graph is responsible for eliminating the former sparse
+backward floor. Uniform pixels activate more tiles and pairs for the same pixel
+budget, directly reducing that gain. Even at 100% active tiles, culling removes
+the 75% of pairs that are outside the image, so compact projection remains
+about twice as fast.
+
+Run a one-case smoke check before collecting the full matrix:
+
+```bash
+CUDA_HOME=/usr python benchmarks/benchmark_batched.py --smoke \
+  --json tmp/sparse_benchmark_smoke.json
+```
+
+Then collect publishable results with:
+
+```bash
+CUDA_HOME=/usr python benchmarks/benchmark_batched.py \
+  --batch-sizes 1 4 --points 50000 --sizes 256 512 \
+  --warmups 10 --iterations 30 --json tmp/sparse_benchmark.json
+```
+
+For a separate multi-view scaling row, append a C=16 workload without changing
+the primary C=1/4 matrix:
+
+```bash
+CUDA_HOME=/usr python benchmarks/benchmark_batched.py \
+  --include-16-views --sizes 512 --points 50000 \
+  --warmups 10 --iterations 30 --json tmp/sparse_benchmark_c16.json
+```
+
+The C=16 result is useful for assessing how compact pair projection behaves as
+the number of views grows. It remains a synthetic rendering benchmark, not a
+camera-selection, HDE, or training-sampling method.
+
+On the same machine, the 512²/C=16 1%-tile side run had 800,000 possible
+Gaussian-camera pairs and a 257.93 ms, 509.9 MiB dense baseline:
+
+| Selection | Active tiles/image | Pairs | Forward | Backward | Total | Dense/sparse | Peak |
+|:--|--:|--:|--:|--:|--:|--:|--:|
+| tile-aware | 11 | 5,630 (0.70%) | 3.67 ms | 4.67 ms | 8.34 ms | 30.93x | 28.8 MiB |
+| uniform | 163 | 58,280 (7.29%) | 5.61 ms | 37.00 ms | 42.61 ms | 6.05x | 60.1 MiB |
+
+This higher-view row reinforces the mechanism: local selections keep the active
+pair fraction fixed while avoiding a dense `C × N` covariance/projection graph.
+Scattered selections still activate many tiles and therefore many more pairs.
+
+The benchmark accepts any available `nvcc` toolkit and prints a warning when it
+differs from PyTorch's CUDA version; preserve that warning and the JSON metadata
+with any reported measurements.
 
 The example mesh comes from the
 [Stanford 3D Scanning Repository](https://graphics.stanford.edu/data/3Dscanrep/).

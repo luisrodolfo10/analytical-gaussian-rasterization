@@ -132,6 +132,161 @@ class _RasterizeProjected(torch.autograd.Function):
         )
 
 
+class _RasterizeProjectedSparse(torch.autograd.Function):
+    """Autograd bridge for compact selected-pixel analytical compositing."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        means2d: torch.Tensor,
+        basis: torch.Tensor,
+        sigmas: torch.Tensor,
+        depths: torch.Tensor,
+        radii: torch.Tensor,
+        colors: torch.Tensor,
+        opacities: torch.Tensor,
+        image_ids: torch.Tensor,
+        gaussian_ids: torch.Tensor,
+        backgrounds: torch.Tensor,
+        pixel_indices: torch.Tensor,
+        pixel_order: torch.Tensor,
+        active_tiles: torch.Tensor,
+        pixel_ranges: torch.Tensor,
+        dense_to_active: torch.Tensor,
+        width: int,
+        height: int,
+    ):
+        result = _C.rasterize_projected_sparse_batched(
+            means2d,
+            basis,
+            sigmas,
+            depths,
+            radii,
+            colors,
+            opacities,
+            image_ids,
+            backgrounds,
+            pixel_indices,
+            pixel_order,
+            active_tiles,
+            pixel_ranges,
+            dense_to_active,
+            width,
+            height,
+        )
+        (
+            color,
+            alpha,
+            depth,
+            point_list,
+            ranges,
+            final_t,
+            n_contrib,
+            pixel_order,
+            active_tiles,
+            pixel_ranges,
+            _dense_to_active,
+        ) = result
+        ctx.width = width
+        ctx.height = height
+        ctx.save_for_backward(
+            means2d,
+            basis,
+            sigmas,
+            depths,
+            colors,
+            opacities,
+            image_ids,
+            gaussian_ids,
+            backgrounds,
+            pixel_indices,
+            pixel_order,
+            active_tiles,
+            pixel_ranges,
+            point_list,
+            ranges,
+            final_t,
+            n_contrib,
+        )
+        return color, alpha, depth
+
+    @staticmethod
+    def backward(ctx, grad_color, grad_alpha, grad_depth):
+        (
+            means2d,
+            basis,
+            sigmas,
+            depths,
+            colors,
+            opacities,
+            image_ids,
+            gaussian_ids,
+            backgrounds,
+            pixel_indices,
+            pixel_order,
+            active_tiles,
+            pixel_ranges,
+            point_list,
+            ranges,
+            final_t,
+            n_contrib,
+        ) = ctx.saved_tensors
+        del gaussian_ids
+        if grad_color is None:
+            grad_color = torch.zeros(
+                (*final_t.shape, colors.shape[-1]),
+                device=colors.device,
+                dtype=colors.dtype,
+            )
+        if grad_alpha is None:
+            grad_alpha = torch.zeros_like(final_t).unsqueeze(-1)
+        if grad_depth is None:
+            grad_depth = torch.zeros_like(final_t).unsqueeze(-1)
+        grads = _C.rasterize_projected_sparse_batched_backward(
+            means2d,
+            basis,
+            sigmas,
+            depths,
+            colors,
+            opacities,
+            image_ids,
+            backgrounds,
+            pixel_indices,
+            pixel_order,
+            active_tiles,
+            pixel_ranges,
+            point_list,
+            ranges,
+            final_t,
+            n_contrib,
+            grad_color.contiguous(),
+            grad_alpha.contiguous(),
+            grad_depth.contiguous(),
+            ctx.width,
+            ctx.height,
+        )
+        grad_means2d, grad_basis, grad_sigmas, grad_depths, grad_colors, grad_opacities = grads
+        return (
+            grad_means2d,
+            grad_basis,
+            grad_sigmas,
+            grad_depths,
+            None,
+            grad_colors,
+            grad_opacities,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+
+
 def _quaternion_to_matrix(quats: torch.Tensor) -> torch.Tensor:
     """Convert wxyz quaternions to rotation matrices."""
 
@@ -210,8 +365,168 @@ def _evaluate_sh(degree: int, coeffs: torch.Tensor, directions: torch.Tensor) ->
 
 
 def _validate_cuda_float(name: str, tensor: torch.Tensor) -> None:
+    """Require a float32 CUDA tensor on the rasterizer fast path."""
+
     if not tensor.is_cuda or tensor.dtype != torch.float32:
         raise ValueError(f"{name} must be a float32 CUDA tensor")
+
+
+def _project_active_pairs(
+    active_means: torch.Tensor,
+    active_covars: torch.Tensor,
+    active_views: torch.Tensor,
+    active_Ks: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Differentiably project only the compact Gaussian-camera pair list."""
+
+    rotation = active_views[:, :3, :3]
+    translation = active_views[:, :3, 3]
+    means_camera = (rotation @ active_means.unsqueeze(-1)).squeeze(-1) + translation
+    x, y, z = means_camera.unbind(-1)
+    safe_z = torch.where(
+        z.abs() >= 1e-7,
+        z,
+        torch.where(z < 0, -torch.full_like(z, 1e-7), torch.full_like(z, 1e-7)),
+    )
+    fx, fy = active_Ks[:, 0, 0], active_Ks[:, 1, 1]
+    means2d = torch.stack((fx * x / safe_z + active_Ks[:, 0, 2], fy * y / safe_z + active_Ks[:, 1, 2]), dim=-1)
+    zeros = torch.zeros_like(safe_z)
+    jacobian = torch.stack((
+        fx / safe_z, zeros, -fx * x / safe_z.square(),
+        zeros, fy / safe_z, -fy * y / safe_z.square(),
+    ), dim=-1).reshape(-1, 2, 3)
+    covars_camera = rotation @ active_covars @ rotation.transpose(-1, -2)
+    covars2d = jacobian @ covars_camera @ jacobian.transpose(-1, -2)
+    cov_xx, cov_xy, cov_yy = covars2d[:, 0, 0], covars2d[:, 0, 1], covars2d[:, 1, 1]
+    half_trace = 0.5 * (cov_xx + cov_yy)
+    root = torch.sqrt((0.5 * (cov_xx - cov_yy)).square().add(cov_xy.square()).clamp_min(1e-20))
+    lambda_max = (half_trace + root).clamp_min(1e-8)
+    lambda_min = (half_trace - root).clamp_min(1e-8)
+    vector_x, vector_y = cov_xy, lambda_max - cov_xx
+    vector_norm_squared = vector_x.square() + vector_y.square()
+    vector_norm = torch.sqrt(vector_norm_squared.clamp_min(1e-24))
+    fallback_x = (cov_xx >= cov_yy).to(cov_xx.dtype)
+    vector_x = torch.where(vector_norm_squared > 1e-24, vector_x / vector_norm, fallback_x)
+    vector_y = torch.where(vector_norm_squared > 1e-24, vector_y / vector_norm, 1.0 - fallback_x)
+    basis = torch.stack((vector_x, vector_y, -vector_y, vector_x), dim=-1)
+    sigmas = torch.stack((lambda_max.sqrt(), lambda_min.sqrt()), dim=-1)
+    return means2d, basis, sigmas, z, torch.ceil(3.0 * sigmas[:, 0]).to(torch.int32)
+
+
+def _rasterize_active_pairs(
+    means: torch.Tensor,
+    quats: torch.Tensor | None,
+    scales: torch.Tensor | None,
+    covars: torch.Tensor | None,
+    opacities: torch.Tensor,
+    colors: torch.Tensor,
+    viewmats: torch.Tensor,
+    intrinsics: torch.Tensor,
+    backgrounds: torch.Tensor | None,
+    pixel_indices: torch.Tensor,
+    width: int,
+    height: int,
+    near_plane: float,
+    far_plane: float,
+    radius_clip: float,
+    sh_degree: int | None,
+    render_mode: RenderMode,
+    batch_dims: torch.Size,
+) -> tuple[torch.Tensor, torch.Tensor, dict[str, object]]:
+    """Cull, project, and composite only Gaussian-camera pairs touching sparse tiles."""
+
+    b, n = means.shape[:2]
+    camera_count = viewmats.shape[1]
+    channels = colors.shape[-1]
+    if channels < 1:
+        raise ValueError("colors must contain at least one feature channel")
+    if backgrounds is None:
+        backgrounds_b = means.new_zeros((b, camera_count, channels))
+    else:
+        _validate_cuda_float("backgrounds", backgrounds)
+        if backgrounds.device != means.device or backgrounds.shape != batch_dims + (camera_count, channels):
+            raise ValueError("backgrounds must have shape [..., C, D]")
+        backgrounds_b = backgrounds.reshape(b, camera_count, channels)
+    flat_pixels = pixel_indices.reshape(b * camera_count, pixel_indices.shape[-1]).contiguous()
+    pixel_order, active_tiles, pixel_ranges, dense_to_active = _C.preprocess_sparse_pixels(flat_pixels, width, height)
+    if covars is None:
+        assert quats is not None and scales is not None
+        with torch.no_grad():
+            cull_rotations = _quaternion_to_matrix(quats.detach())
+            cull_covars = (
+                cull_rotations
+                @ torch.diag_embed(scales.detach().square())
+                @ cull_rotations.transpose(-1, -2)
+            )
+    else:
+        cull_covars = covars.detach()
+    batch_ids, camera_ids, image_ids, gaussian_ids = _C.select_active_gaussian_pairs(
+        means.detach().contiguous(), cull_covars.contiguous(), viewmats.contiguous(), intrinsics.contiguous(),
+        dense_to_active, width, height, near_plane, far_plane, radius_clip,
+    )
+    active_means = means[batch_ids, gaussian_ids]
+    active_views = viewmats[batch_ids, camera_ids]
+    active_Ks = intrinsics[batch_ids, camera_ids]
+    if covars is None:
+        active_quats = quats[batch_ids, gaussian_ids]
+        active_scales = scales[batch_ids, gaussian_ids]
+        active_rotations = _quaternion_to_matrix(active_quats)
+        active_covars = (
+            active_rotations
+            @ torch.diag_embed(active_scales.square())
+            @ active_rotations.transpose(-1, -2)
+        )
+    else:
+        active_covars = covars[batch_ids, gaussian_ids]
+    means2d, basis, sigmas, depths, radii = _project_active_pairs(
+        active_means, active_covars, active_views, active_Ks
+    )
+    if sh_degree is not None:
+        if colors.ndim != len(batch_dims) + 3 or colors.shape[:-2] != batch_dims + (n,):
+            raise ValueError("SH colors must have shape [..., N, K, D]")
+        camera_centers = -(active_views[:, :3, :3].transpose(-1, -2) @ active_views[:, :3, 3, None]).squeeze(-1)
+        directions = torch.nn.functional.normalize(active_means - camera_centers, dim=-1)
+        projected_colors = _evaluate_sh(sh_degree, colors.reshape(b, n, colors.shape[-2], channels)[batch_ids, gaussian_ids], directions)
+    elif colors.ndim == len(batch_dims) + 2 and colors.shape[:-1] == batch_dims + (n,):
+        projected_colors = colors.reshape(b, n, channels)[batch_ids, gaussian_ids]
+    elif colors.ndim == len(batch_dims) + 3 and colors.shape[:-2] == batch_dims + (camera_count, n):
+        projected_colors = colors.reshape(b, camera_count, n, channels)[batch_ids, camera_ids, gaussian_ids]
+    else:
+        raise ValueError("colors must have shape [..., N, D] or [..., C, N, D]")
+    active_opacities = opacities.reshape(b, n)[batch_ids, gaussian_ids]
+    rendered_chunks: list[torch.Tensor] = []
+    alpha = depth = None
+    for channel_start in range(0, channels, 32):
+        channel_end = min(channel_start + 32, channels)
+        rendered_chunk, chunk_alpha, chunk_depth = _RasterizeProjectedSparse.apply(
+            means2d.contiguous(), basis.contiguous(), sigmas.contiguous(), depths.contiguous(), radii.contiguous(),
+            projected_colors[:, channel_start:channel_end].contiguous(), active_opacities.contiguous(), image_ids.contiguous(),
+            gaussian_ids.contiguous(), backgrounds_b.reshape(b * camera_count, channels)[:, channel_start:channel_end].contiguous(),
+            flat_pixels, pixel_order, active_tiles, pixel_ranges, dense_to_active, width, height,
+        )
+        rendered_chunks.append(rendered_chunk)
+        if alpha is None:
+            alpha, depth = chunk_alpha, chunk_depth
+    rendered = torch.cat(rendered_chunks, dim=-1).reshape(batch_dims + (camera_count, pixel_indices.shape[-1], channels))
+    assert alpha is not None and depth is not None
+    alpha = alpha.reshape(batch_dims + (camera_count, pixel_indices.shape[-1], 1))
+    depth = depth.reshape(batch_dims + (camera_count, pixel_indices.shape[-1], 1))
+    if render_mode == "D":
+        rendered = depth
+    elif render_mode == "ED":
+        rendered = depth / alpha.clamp_min(1e-10)
+    elif render_mode == "RGB+D":
+        rendered = torch.cat((rendered, depth), dim=-1)
+    return rendered, alpha, {
+        "batch_ids": batch_ids,
+        "camera_ids": camera_ids,
+        "gaussian_ids": gaussian_ids,
+        "image_ids": image_ids,
+        "means2d": means2d,
+        "radii": radii,
+        "pixel_indices": pixel_indices,
+        "sparse": True,
+    }
 
 
 def rasterization(
@@ -233,11 +548,14 @@ def rasterization(
     packed: bool = False,
     render_mode: RenderMode = "RGB",
     covars: torch.Tensor | None = None,
+    pixel_indices: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, dict[str, object]]:
     """Render arbitrary batches of scenes and cameras in one fused pipeline.
 
     Leading dimensions identify independent scenes, while ``C`` in the camera
-    tensors identifies viewpoints that share the corresponding scene.
+    tensors identifies viewpoints that share the corresponding scene. Supplying
+    ``pixel_indices`` with shape ``[..., C, P]`` renders only those flattened
+    image positions and returns compact ``[..., C, P, D]`` outputs.
     """
 
     if render_mode not in {"RGB", "D", "ED", "RGB+D"}:
@@ -264,6 +582,20 @@ def rasterization(
         raise ValueError("at least one camera is required")
     if Ks.shape != batch_dims + (camera_count, 3, 3):
         raise ValueError("Ks must have shape [..., C, 3, 3]")
+    pixels_per_camera = None
+    if pixel_indices is not None:
+        if (
+            not pixel_indices.is_cuda
+            or pixel_indices.device != means.device
+            or pixel_indices.dtype != torch.int64
+        ):
+            raise ValueError("pixel_indices must be an int64 CUDA tensor on the means device")
+        if pixel_indices.ndim != len(batch_dims) + 2:
+            raise ValueError("pixel_indices must have shape [..., C, P]")
+        if pixel_indices.shape[:-2] != batch_dims or pixel_indices.shape[-2] != camera_count:
+            raise ValueError("pixel_indices must have shape [..., C, P]")
+        pixels_per_camera = pixel_indices.shape[-1]
+        flat_pixel_indices = pixel_indices.reshape(-1, pixels_per_camera)
     if covars is None:
         if quats is None or scales is None:
             raise ValueError("provide quats/scales or covars")
@@ -273,8 +605,6 @@ def rasterization(
             raise ValueError("quats and scales must be on the means device")
         if quats.shape != batch_dims + (n, 4) or scales.shape != batch_dims + (n, 3):
             raise ValueError("quats/scales have incompatible shapes")
-        rotations = _quaternion_to_matrix(quats)
-        covars = rotations @ torch.diag_embed(scales.square()) @ rotations.transpose(-1, -2)
     else:
         _validate_cuda_float("covars", covars)
         if covars.device != means.device:
@@ -284,10 +614,38 @@ def rasterization(
 
     b = math.prod(batch_dims) if batch_dims else 1
     means_b = means.reshape(b, n, 3)
-    covars_b = covars.reshape(b, n, 3, 3)
+    quats_b = quats.reshape(b, n, 4) if quats is not None else None
+    scales_b = scales.reshape(b, n, 3) if scales is not None else None
+    covars_b = covars.reshape(b, n, 3, 3) if covars is not None else None
     # Camera parameters intentionally act as constants in this release.
     views_b = viewmats.detach().reshape(b, camera_count, 4, 4)
     intrinsics_b = Ks.detach().reshape(b, camera_count, 3, 3)
+    if pixel_indices is not None:
+        return _rasterize_active_pairs(
+            means_b,
+            quats_b,
+            scales_b,
+            covars_b,
+            opacities.reshape(b, n),
+            colors,
+            views_b,
+            intrinsics_b,
+            backgrounds,
+            pixel_indices,
+            width,
+            height,
+            near_plane,
+            far_plane,
+            radius_clip,
+            sh_degree,
+            render_mode,
+            batch_dims,
+        )
+    if covars_b is None:
+        assert quats is not None and scales is not None
+        rotations = _quaternion_to_matrix(quats)
+        covars = rotations @ torch.diag_embed(scales.square()) @ rotations.transpose(-1, -2)
+        covars_b = covars.reshape(b, n, 3, 3)
     rotation = views_b[..., :3, :3]
     translation = views_b[..., :3, 3]
     means_camera = torch.einsum("bcij,bnj->bcni", rotation, means_b) + translation[:, :, None, :]
@@ -421,22 +779,36 @@ def rasterization(
     # Larger feature vectors reuse the same fused image batch in channel chunks.
     for channel_start in range(0, channels, 32):
         channel_end = min(channel_start + 32, channels)
-        rendered_chunk, chunk_alpha, chunk_depth = _RasterizeProjected.apply(
+        rasterize = _RasterizeProjectedSparse if pixel_indices is not None else _RasterizeProjected
+        rasterize_args = (
             selected_means.contiguous(), selected_basis.contiguous(), selected_sigmas.contiguous(),
             selected_depths.contiguous(), selected_radii.contiguous(),
             selected_colors[:, channel_start:channel_end].contiguous(),
             selected_opacities.contiguous(), image_ids.contiguous(), gaussian_ids.contiguous(),
             backgrounds_b.reshape(image_count, channels)[:, channel_start:channel_end].contiguous(),
-            width, height,
         )
+        if pixel_indices is not None:
+            rendered_chunk, chunk_alpha, chunk_depth = rasterize.apply(
+                *rasterize_args, flat_pixel_indices.contiguous(), width, height
+            )
+        else:
+            rendered_chunk, chunk_alpha, chunk_depth = rasterize.apply(
+                *rasterize_args, width, height
+            )
         rendered_chunks.append(rendered_chunk)
         if alpha is None:
             alpha, depth = chunk_alpha, chunk_depth
     rendered = torch.cat(rendered_chunks, dim=-1)
     assert alpha is not None and depth is not None
-    rendered = rendered.reshape(batch_dims + (camera_count, height, width, channels))
-    alpha = alpha.reshape(batch_dims + (camera_count, height, width, 1))
-    depth = depth.reshape(batch_dims + (camera_count, height, width, 1))
+    if pixel_indices is None:
+        rendered = rendered.reshape(batch_dims + (camera_count, height, width, channels))
+        alpha = alpha.reshape(batch_dims + (camera_count, height, width, 1))
+        depth = depth.reshape(batch_dims + (camera_count, height, width, 1))
+    else:
+        assert pixels_per_camera is not None
+        rendered = rendered.reshape(batch_dims + (camera_count, pixels_per_camera, channels))
+        alpha = alpha.reshape(batch_dims + (camera_count, pixels_per_camera, 1))
+        depth = depth.reshape(batch_dims + (camera_count, pixels_per_camera, 1))
     if render_mode == "D":
         rendered = depth
     elif render_mode == "ED":

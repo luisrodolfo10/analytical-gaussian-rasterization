@@ -25,4 +25,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("mark_visible", &markVisible);
   m.def("rasterize_projected_batched", &rasterizeProjectedBatched);
   m.def("rasterize_projected_batched_backward", &rasterizeProjectedBatchedBackward);
+  m.def("rasterize_projected_sparse_batched", &rasterizeProjectedSparseBatched);
+  m.def("rasterize_projected_sparse_batched_backward", &rasterizeProjectedSparseBatchedBackward);
+  m.def("preprocess_sparse_pixels", &preprocessSparsePixels);
+  m.def("select_active_gaussian_pairs", &selectActiveGaussianPairs);
 }
