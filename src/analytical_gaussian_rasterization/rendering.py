@@ -413,6 +413,46 @@ def _project_active_pairs(
     return means2d, basis, sigmas, z, torch.ceil(3.0 * sigmas[:, 0]).to(torch.int32)
 
 
+def preprocess_full_sparse_tiles(
+    pixel_indices: torch.Tensor,
+    tile_indices: torch.Tensor,
+    width: int,
+    height: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Build sparse state directly for pixel blocks containing complete 16x16 tiles."""
+    image_count, pixels_per_image = pixel_indices.shape
+    tiles_per_image = tile_indices.shape[-1]
+    pixels_per_tile = 16 * 16
+    if pixels_per_image != tiles_per_image * pixels_per_tile:
+        raise ValueError("tile_indices requires one consecutive 16x16 pixel block per tile")
+    tile_width = (width + 15) // 16
+    tile_height = (height + 15) // 16
+    dense_tile_count = image_count * tile_width * tile_height
+    image_offsets = (
+        torch.arange(image_count, device=tile_indices.device, dtype=torch.int64)
+        * tile_width
+        * tile_height
+    )[:, None]
+    active_tiles = (tile_indices + image_offsets).reshape(-1).contiguous()
+    active_count = active_tiles.numel()
+    pixel_order = torch.arange(
+        pixel_indices.numel(), device=pixel_indices.device, dtype=torch.int32
+    )
+    range_starts = torch.arange(
+        active_count, device=pixel_indices.device, dtype=torch.int32
+    ) * pixels_per_tile
+    pixel_ranges = torch.stack((range_starts, range_starts + pixels_per_tile), dim=-1)
+    dense_to_active = torch.full(
+        (dense_tile_count,), -1, device=pixel_indices.device, dtype=torch.int32
+    )
+    dense_to_active.scatter_(
+        0,
+        active_tiles,
+        torch.arange(active_count, device=pixel_indices.device, dtype=torch.int32),
+    )
+    return pixel_order, active_tiles, pixel_ranges, dense_to_active
+
+
 def _rasterize_active_pairs(
     means: torch.Tensor,
     quats: torch.Tensor | None,
@@ -424,6 +464,7 @@ def _rasterize_active_pairs(
     intrinsics: torch.Tensor,
     backgrounds: torch.Tensor | None,
     pixel_indices: torch.Tensor,
+    tile_indices: torch.Tensor | None,
     width: int,
     height: int,
     near_plane: float,
@@ -448,7 +489,13 @@ def _rasterize_active_pairs(
             raise ValueError("backgrounds must have shape [..., C, D]")
         backgrounds_b = backgrounds.reshape(b, camera_count, channels)
     flat_pixels = pixel_indices.reshape(b * camera_count, pixel_indices.shape[-1]).contiguous()
-    pixel_order, active_tiles, pixel_ranges, dense_to_active = _C.preprocess_sparse_pixels(flat_pixels, width, height)
+    if tile_indices is None:
+        pixel_order, active_tiles, pixel_ranges, dense_to_active = _C.preprocess_sparse_pixels(flat_pixels, width, height)
+    else:
+        flat_tiles = tile_indices.reshape(b * camera_count, tile_indices.shape[-1]).contiguous()
+        pixel_order, active_tiles, pixel_ranges, dense_to_active = preprocess_full_sparse_tiles(
+            flat_pixels, flat_tiles, width, height
+        )
     if covars is None:
         assert quats is not None and scales is not None
         with torch.no_grad():
@@ -549,13 +596,16 @@ def rasterization(
     render_mode: RenderMode = "RGB",
     covars: torch.Tensor | None = None,
     pixel_indices: torch.Tensor | None = None,
+    tile_indices: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, dict[str, object]]:
     """Render arbitrary batches of scenes and cameras in one fused pipeline.
 
     Leading dimensions identify independent scenes, while ``C`` in the camera
     tensors identifies viewpoints that share the corresponding scene. Supplying
     ``pixel_indices`` with shape ``[..., C, P]`` renders only those flattened
-    image positions and returns compact ``[..., C, P, D]`` outputs.
+    image positions and returns compact ``[..., C, P, D]`` outputs. Supplying
+    ``tile_indices`` skips pixel sorting when every consecutive 256-pixel block
+    contains one complete 16x16 tile identified by the corresponding tile ID.
     """
 
     if render_mode not in {"RGB", "D", "ED", "RGB+D"}:
@@ -596,6 +646,19 @@ def rasterization(
             raise ValueError("pixel_indices must have shape [..., C, P]")
         pixels_per_camera = pixel_indices.shape[-1]
         flat_pixel_indices = pixel_indices.reshape(-1, pixels_per_camera)
+    if tile_indices is not None:
+        if pixel_indices is None:
+            raise ValueError("tile_indices requires pixel_indices")
+        if (
+            not tile_indices.is_cuda
+            or tile_indices.device != means.device
+            or tile_indices.dtype != torch.int64
+        ):
+            raise ValueError("tile_indices must be an int64 CUDA tensor on the means device")
+        if tile_indices.ndim != len(batch_dims) + 2:
+            raise ValueError("tile_indices must have shape [..., C, T]")
+        if tile_indices.shape[:-2] != batch_dims or tile_indices.shape[-2] != camera_count:
+            raise ValueError("tile_indices must have shape [..., C, T]")
     if covars is None:
         if quats is None or scales is None:
             raise ValueError("provide quats/scales or covars")
@@ -632,6 +695,7 @@ def rasterization(
             intrinsics_b,
             backgrounds,
             pixel_indices,
+            tile_indices,
             width,
             height,
             near_plane,
